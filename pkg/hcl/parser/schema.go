@@ -410,3 +410,24 @@ var (
 	ProviderReservedNames = reservedNames(providerSchema)
 	ModuleReservedNames   = reservedNames(moduleSchema)
 )
+
+// PulumiOptionNames lists the attributes the nested `pulumi` block accepts in
+// the given block kind: "resource", "data" or "provider".
+func PulumiOptionNames(kind string) []string {
+	var schema *hcl.BodySchema
+	switch kind {
+	case "resource":
+		schema = pulumiResourceOptionsSchema
+	case "data":
+		schema = pulumiDataOptionsSchema
+	case "provider":
+		schema = pulumiProviderOptionsSchema
+	default:
+		return nil
+	}
+	names := make([]string, len(schema.Attributes))
+	for i, a := range schema.Attributes {
+		names[i] = a.Name
+	}
+	return names
+}

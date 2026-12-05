@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/pulumi/pulumi-hcl/pkg/server"
+	"github.com/pulumi/pulumi-hcl/pkg/terraforminit"
 	"github.com/pulumi/pulumi-hcl/pkg/version"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/cmdutil"
 	"github.com/pulumi/pulumi/sdk/v3/go/common/util/contract"
@@ -59,6 +60,16 @@ func parseRunParams(fs *flag.FlagSet, args []string) (*runParams, error) {
 }
 
 func main() {
+	// Terraform starts the links that `pulumi install` writes for the
+	// terraformInit runtime option as providers.
+	if dir, ok := terraforminit.SchemaProviderDir(os.Args[0]); ok {
+		if err := terraforminit.ServeSchemaProvider(context.Background(), dir); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	// Check for --version before full parsing to avoid warning
 	for _, arg := range os.Args[1:] {
 		if arg == "--version" || arg == "-version" {

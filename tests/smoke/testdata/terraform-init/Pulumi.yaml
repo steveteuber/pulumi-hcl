@@ -1,0 +1,7 @@
+name: smoke-terraform-init
+main: program
+runtime:
+  name: hcl
+  options:
+    terraformInit: true
+description: Writes a Terraform working directory for editor tooling on `pulumi install`.

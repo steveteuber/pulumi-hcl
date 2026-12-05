@@ -41,6 +41,7 @@ import (
 	"github.com/pulumi/pulumi-hcl/pkg/hcl/packages"
 	"github.com/pulumi/pulumi-hcl/pkg/hcl/parser"
 	"github.com/pulumi/pulumi-hcl/pkg/hcl/run"
+	"github.com/pulumi/pulumi-hcl/pkg/terraforminit"
 	"github.com/pulumi/pulumi-hcl/pkg/version"
 	"github.com/pulumi/pulumi-hcl/vendored/addrs"
 	"github.com/pulumi/pulumi/pkg/v3/codegen/convert"
@@ -178,6 +179,29 @@ const bridgePackageVersion = "1.5.1" // renovate: github-releases pulumi/pulumi-
 //	  options:
 //	    terraformProviderVersion: ${VERSION}
 const terraformProviderVersionOption = "terraformProviderVersion"
+
+// terraformInitOption is the Pulumi.yaml runtime option that makes
+// `pulumi install` write a Terraform-compatible working directory (.terraform/
+// and .terraform.lock.hcl) so that Terraform tooling such as terraform-ls works:
+//
+//	runtime:
+//	  name: hcl
+//	  options:
+//	    terraformInit: true
+const terraformInitOption = "terraformInit"
+
+// terraformInitEnabled reports whether the terraformInit runtime option is set.
+func terraformInitEnabled(info *pulumirpc.ProgramInfo) (bool, error) {
+	raw, ok := info.GetOptions().AsMap()[terraformInitOption]
+	if !ok {
+		return false, nil
+	}
+	enabled, ok := raw.(bool)
+	if !ok {
+		return false, fmt.Errorf("runtime option %s: expected a boolean, got %v", terraformInitOption, raw)
+	}
+	return enabled, nil
+}
 
 // bridgeVersion returns the terraform-provider release install specs resolve
 // to: the terraformProviderVersion runtime option when set, else the built-in
@@ -341,7 +365,7 @@ func (host *LanguageHost) programRequirements(
 		// modules those files call can report their own errors.
 		config, dirDiags := p.ParseDirectory(dir)
 		diags = diags.Extend(dirDiags)
-		diags = diags.Extend(collectRequirementsRec(ctx, config, dir, tf, pulumi, aliases, loader, visited))
+		diags = diags.Extend(collectRequirementsRec(ctx, config, dir, tf, pulumi, aliases, loader, &moduleWalk{visited: visited}))
 	}
 	if diags.HasErrors() {
 		return nil, nil, host.logInvalidProgram(ctx, diags)
@@ -653,12 +677,22 @@ func (r *tfRequirement) constraint() string { return strings.Join(sortedKeys(r.c
 func collectRequirements(
 	ctx context.Context, loader *modules.Loader, config *ast.Config, workDir string,
 ) (tf map[string]*tfRequirement, pulumi map[string]string, aliases map[string]*ast.RequiredProvider, err error) {
+	return collectRequirementsVisiting(ctx, loader, config, workDir, nil)
+}
+
+// collectRequirementsVisiting is collectRequirements that also calls visit for
+// every module call, see moduleWalk.
+func collectRequirementsVisiting(
+	ctx context.Context, loader *modules.Loader, config *ast.Config, workDir string,
+	visit func(key string, call *ast.Module, loaded *modules.LoadedModule),
+) (tf map[string]*tfRequirement, pulumi map[string]string, aliases map[string]*ast.RequiredProvider, err error) {
 	tf = map[string]*tfRequirement{}
 	pulumi = map[string]string{}
 	aliases = map[string]*ast.RequiredProvider{}
 	// The requirements of a module that fails to load are incomplete and can be
 	// invalid, so they must not be used.
-	diags := collectRequirementsRec(ctx, config, workDir, tf, pulumi, aliases, loader, map[string]struct{}{})
+	diags := collectRequirementsRec(ctx, config, workDir, tf, pulumi, aliases, loader,
+		&moduleWalk{visited: map[string]struct{}{}, visit: visit, ancestors: []string{workDir}})
 	if diags.HasErrors() {
 		return nil, nil, nil, errorDiags(diags)
 	}
@@ -677,6 +711,17 @@ func errorDiags(diags hcl.Diagnostics) hcl.Diagnostics {
 	return errs
 }
 
+// moduleWalk is the state of the walk through the module calls.
+type moduleWalk struct {
+	visited map[string]struct{}
+	// visit, if set, is called for every module call, with the key of the call
+	// as in Terraform's module manifest: "outer.inner" for the call inner in
+	// the module of the call outer.
+	visit     func(key string, call *ast.Module, loaded *modules.LoadedModule)
+	key       string
+	ancestors []string
+}
+
 // collectRequirementsRec is collectRequirements, plus the diagnostics of each
 // module that fails to resolve or to parse. It loads each module directory
 // once, so a module that many module blocks call reports its errors once.
@@ -684,7 +729,7 @@ func collectRequirementsRec(
 	ctx context.Context,
 	config *ast.Config, workDir string,
 	tf map[string]*tfRequirement, pulumi map[string]string, aliases map[string]*ast.RequiredProvider,
-	loader *modules.Loader, visited map[string]struct{},
+	loader *modules.Loader, walk *moduleWalk,
 ) hcl.Diagnostics {
 	if config == nil {
 		return nil
@@ -776,12 +821,28 @@ func collectRequirementsRec(
 			diags = diags.Append(modules.CannotLoad(mod, err))
 			continue
 		}
-		if _, seen := visited[loaded.SourcePath]; seen {
+		key := name
+		if walk.key != "" {
+			key = walk.key + "." + name
+		}
+		if walk.visit != nil {
+			walk.visit(key, mod, loaded)
+		}
+		_, seen := walk.visited[loaded.SourcePath]
+		walk.visited[loaded.SourcePath] = struct{}{}
+		// A visitor sees every module call, so a module that several calls
+		// load is walked again, except for a call that includes itself.
+		if (seen && walk.visit == nil) || slices.Contains(walk.ancestors, loaded.SourcePath) {
 			continue
 		}
-		visited[loaded.SourcePath] = struct{}{}
-		diags = diags.Extend(loadDiags)
-		diags = diags.Extend(collectRequirementsRec(ctx, loaded.Config, loaded.SourcePath, tf, pulumi, aliases, loader, visited))
+		child := &moduleWalk{
+			visited: walk.visited, visit: walk.visit, key: key,
+			ancestors: append(slices.Clone(walk.ancestors), loaded.SourcePath),
+		}
+		childDiags := collectRequirementsRec(ctx, loaded.Config, loaded.SourcePath, tf, pulumi, aliases, loader, child)
+		if !seen {
+			diags = diags.Extend(loadDiags).Extend(childDiags)
+		}
 	}
 	return diags
 }
@@ -943,8 +1004,120 @@ func (host *LanguageHost) InstallDependencies(
 	server pulumirpc.LanguageRuntime_InstallDependenciesServer,
 ) error {
 	// Provider plugins are installed by the CLI from the specs
-	// GetRequiredPackages emits; there is nothing else to install.
-	return nil
+	// GetRequiredPackages emits; the only thing left to do is the optional
+	// Terraform working directory for editor tooling.
+	enabled, err := terraformInitEnabled(req.Info)
+	if err != nil || !enabled {
+		return err
+	}
+
+	stdout, stderr := installOutput{server: server}, installOutput{server: server, stderr: true}
+	// The CLI installs the Terraform providers only after this returns, but
+	// the working directory links them.
+	if err := host.installTerraformProviders(server.Context(), req.Info, stdout, stderr); err != nil {
+		_, _ = fmt.Fprintf(stderr, "warning: installing the Terraform providers: %v\n", err)
+	}
+
+	programDir, err := installProgramDir(req.Info)
+	if err != nil {
+		return err
+	}
+	sdkInfos, err := readSDKInfos(req.Info.RootDirectory)
+	if err != nil {
+		return fmt.Errorf("unable to read parameterization: %w", err)
+	}
+	config, diags := parser.NewParser().ParseDirectory(programDir)
+	if diags.HasErrors() {
+		return diags
+	}
+
+	var modulesCalled []terraforminit.ModuleRecord
+	tfReqs, pulumiPkgs, aliases, err := collectRequirementsVisiting(
+		server.Context(), modules.NewLoader(modules.LiveResolver(server.Context())), config, programDir,
+		func(key string, call *ast.Module, loaded *modules.LoadedModule) {
+			modulesCalled = append(modulesCalled,
+				terraforminit.NewModuleRecord(programDir, key, call.Source, loaded.Version, loaded.SourcePath))
+		})
+	if err != nil {
+		return err
+	}
+	opts := terraforminit.Options{
+		ProgramDir:     programDir,
+		Modules:        modulesCalled,
+		PulumiPackages: map[string]workspace.PackageDescriptor{},
+		Stdout:         stdout,
+		Stderr:         stderr,
+	}
+	if req, ok := aliases["pulumi"]; ok {
+		// Terraform infers hashicorp/pulumi for pulumi_stack_reference.
+		opts.BuiltinSource = "hashicorp/pulumi"
+		opts.BuiltinVersion = version.Version().String()
+		if req != nil && req.Source != "" {
+			opts.BuiltinSource = req.Source
+		}
+	}
+	for _, source := range sortedKeys(tfReqs) {
+		opts.TerraformProviders = append(opts.TerraformProviders, terraforminit.ProviderRequirement{
+			Source: tfReqs[source].display, Constraint: tfReqs[source].constraint(),
+		})
+	}
+	pinned := map[string]workspace.PackageDescriptor{}
+	addPinnedPulumiPackages(pulumiPkgs, pinned)
+	for name := range pulumiPkgs {
+		// terraform_remote_state is served by the builtin provider in Terraform.
+		if name == run.TerraformStatePackage {
+			continue
+		}
+		// A terraform-provider SDK of the same name serves a different source.
+		_, desc, ok := descriptorForPulumiPackage(name, sdkInfos)
+		if !ok {
+			desc, ok = pinned[name]
+		}
+		if !ok {
+			desc = workspace.PackageDescriptor{PluginDescriptor: workspace.PluginDescriptor{
+				Name: name, Kind: apitype.ResourcePlugin,
+			}}
+		}
+		opts.PulumiPackages[name] = desc
+	}
+	return terraforminit.Install(opts)
+}
+
+// installProgramDir returns the directory of the program to install. Some
+// callers, like `pulumi package add`, pass the project root as the program
+// directory, so `main` of Pulumi.yaml is applied then.
+func installProgramDir(info *pulumirpc.ProgramInfo) (string, error) {
+	dir := info.ProgramDirectory
+	if filepath.Clean(dir) != filepath.Clean(info.RootDirectory) {
+		return dir, nil
+	}
+	proj, err := workspace.LoadProject(filepath.Join(info.RootDirectory, "Pulumi.yaml"))
+	if err != nil {
+		return "", fmt.Errorf("loading Pulumi.yaml: %w", err)
+	}
+	if proj.Main == "" {
+		return dir, nil
+	}
+	return filepath.Join(info.RootDirectory, proj.Main), nil
+}
+
+// installOutput streams install progress to the CLI.
+type installOutput struct {
+	server pulumirpc.LanguageRuntime_InstallDependenciesServer
+	stderr bool
+}
+
+func (o installOutput) Write(p []byte) (int, error) {
+	resp := &pulumirpc.InstallDependenciesResponse{}
+	if o.stderr {
+		resp.Stderr = slices.Clone(p)
+	} else {
+		resp.Stdout = slices.Clone(p)
+	}
+	if err := o.server.Send(resp); err != nil {
+		return 0, err
+	}
+	return len(p), nil
 }
 
 // RuntimeOptionsPrompts returns prompts for runtime options during `pulumi new`.
