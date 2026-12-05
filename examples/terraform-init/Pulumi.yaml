@@ -1,0 +1,6 @@
+name: terraform-init
+description: Editor support for Terraform tooling (terraform-ls) via the terraformInit runtime option
+runtime:
+  name: hcl
+  options:
+    terraformInit: true

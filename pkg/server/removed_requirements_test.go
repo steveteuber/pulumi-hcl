@@ -16,6 +16,8 @@ package server
 
 import (
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 
@@ -23,6 +25,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/pulumi/pulumi-hcl/pkg/hcl/ast"
+	"github.com/pulumi/pulumi-hcl/pkg/hcl/modules"
 	"github.com/pulumi/pulumi-hcl/pkg/hcl/parser"
 )
 
@@ -82,4 +85,48 @@ removed {
 	assert.Equal(t, []string{"registry.opentofu.org/hashicorp/simple"}, slices.Sorted(maps.Keys(tf)))
 	assert.Equal(t, map[string]*ast.RequiredProvider{"simple": nil}, aliases)
 	assert.Empty(t, pulumiPkgs)
+}
+
+// TestCollectRequirementsVisitsEveryModuleCall verifies the visitor sees each
+// module call under its manifest key, also when several calls load the same
+// module, so that nested calls get a record per call.
+func TestCollectRequirementsVisitsEveryModuleCall(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	write := func(path, content string) {
+		require.NoError(t, os.MkdirAll(filepath.Dir(filepath.Join(dir, path)), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(dir, path), []byte(content), 0o600))
+	}
+	write("main.tf", `
+module "a" {
+  source = "./shared"
+}
+module "b" {
+  source = "./shared"
+}
+`)
+	write("shared/main.tf", `
+module "inner" {
+  source = "./inner"
+}
+`)
+	write("shared/inner/main.tf", `
+terraform {
+  required_providers {
+    random = {
+      source = "hashicorp/random"
+    }
+  }
+}
+resource "random_pet" "p" {}
+`)
+	config, diags := parser.NewParser().ParseDirectory(dir)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	var keys []string
+	tf, _, _, err := collectRequirementsVisiting(t.Context(), modules.NewLoader(modules.LiveResolver(t.Context())),
+		config, dir, func(key string, _ *ast.Module, _ *modules.LoadedModule) { keys = append(keys, key) })
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a", "a.inner", "b", "b.inner"}, keys)
+	assert.Len(t, tf, 1, "requirements are still collected once")
 }

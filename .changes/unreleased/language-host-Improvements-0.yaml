@@ -1,0 +1,6 @@
+kind: Improvements
+body: Add the `terraformInit` runtime option, which makes `pulumi install` write a Terraform working directory so that the Terraform Language Server (terraform-ls) works for HCL programs, including `pulumi/*` providers
+time: 2026-12-05T21:50:00+01:00
+custom:
+  Component: language-host
+  PR: "0"

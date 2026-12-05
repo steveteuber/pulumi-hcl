@@ -457,6 +457,33 @@ resource "random_pet" "p" {}
 	})
 }
 
+// TestTerraformInitEnabled verifies the terraformInit runtime option is an
+// opt-in boolean.
+func TestTerraformInitEnabled(t *testing.T) {
+	t.Parallel()
+
+	info := func(t *testing.T, options map[string]any) *pulumirpc.ProgramInfo {
+		opts, err := structpb.NewStruct(options)
+		require.NoError(t, err)
+		return &pulumirpc.ProgramInfo{Options: opts}
+	}
+
+	enabled, err := terraformInitEnabled(info(t, nil))
+	require.NoError(t, err)
+	assert.False(t, enabled)
+
+	enabled, err = terraformInitEnabled(info(t, map[string]any{"terraformInit": true}))
+	require.NoError(t, err)
+	assert.True(t, enabled)
+
+	enabled, err = terraformInitEnabled(info(t, map[string]any{"terraformInit": false}))
+	require.NoError(t, err)
+	assert.False(t, enabled)
+
+	_, err = terraformInitEnabled(info(t, map[string]any{"terraformInit": "yes"}))
+	require.EqualError(t, err, "runtime option terraformInit: expected a boolean, got yes")
+}
+
 func TestGetRequiredPackages_TransitiveModuleSourceResolvedSDK(t *testing.T) {
 	t.Parallel()
 
